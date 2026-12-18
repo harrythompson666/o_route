@@ -74,6 +74,20 @@ function explicitClientSession(
     const trimmed = cacheKey.trim();
     if (trimmed) return trimmed;
   }
+  if (clientHeaders) {
+    for (const [key, rawValue] of Object.entries(clientHeaders)) {
+      if (key.toLowerCase() !== "commandcode-session-id") continue;
+      if (typeof rawValue !== "string") continue;
+      const trimmed = rawValue.trim();
+      if (
+        trimmed &&
+        trimmed.length <= MAX_CLIENT_SESSION_LENGTH &&
+        !/[\u0000-\u001f\u007f]/.test(trimmed)
+      ) {
+        return trimmed;
+      }
+    }
+  }
   return resolveOpencodeSessionIdentity(clientHeaders, body);
 }
 
@@ -88,6 +102,78 @@ function conversationPrefix(params: CommandCodeSessionInput["params"]): string |
   const firstUserContent = firstUser ? JSON.stringify(firstUser.content ?? "") : "";
   if (!system && !firstUserContent) return null;
   return `${system}\0${firstUserContent}`;
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter(
+      (part): part is JsonRecord =>
+        !!part &&
+        typeof part === "object" &&
+        !Array.isArray(part) &&
+        ((part as JsonRecord).type === "text" || (part as JsonRecord).type === "input_text") &&
+        typeof (part as JsonRecord).text === "string"
+    )
+    .map((part) => part.text as string)
+    .join("\n");
+}
+
+/**
+ * Normalize a provider-path request body (Chat, Messages, or Responses) into
+ * the `{ system, messages }` shape consumed by `commandCodeSessionId()`.
+ */
+export function providerConversationParams(body: unknown): {
+  system?: unknown;
+  messages: unknown[];
+} {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { messages: [] };
+  }
+  const input = body as JsonRecord;
+
+  if (Array.isArray(input.messages)) {
+    const systemParts: string[] = [];
+    for (const message of input.messages) {
+      if (!message || typeof message !== "object" || Array.isArray(message)) continue;
+      const msg = message as JsonRecord;
+      if (msg.role === "system" || msg.role === "developer") {
+        const text = extractMessageText(msg.content);
+        if (text) systemParts.push(text);
+      }
+    }
+    const systemText = extractMessageText(input.system);
+    if (systemText) systemParts.push(systemText);
+    const system = systemParts.join("\n\n");
+    return system ? { system, messages: input.messages } : { messages: input.messages };
+  }
+
+  if (input.input !== undefined) {
+    const systemParts: string[] = [];
+    if (typeof input.instructions === "string" && input.instructions) {
+      systemParts.push(input.instructions);
+    }
+    let messages: unknown[] = [];
+    if (typeof input.input === "string") {
+      messages = [{ role: "user", content: input.input }];
+    } else if (Array.isArray(input.input)) {
+      const items = input.input.filter(
+        (item): item is JsonRecord => !!item && typeof item === "object" && !Array.isArray(item)
+      );
+      for (const item of items) {
+        if (item.role === "system" || item.role === "developer") {
+          const text = extractMessageText(item.content);
+          if (text) systemParts.push(text);
+        }
+      }
+      messages = items.map((item) => ({ role: item.role, content: item.content }));
+    }
+    const system = systemParts.join("\n\n");
+    return system ? { system, messages } : { messages };
+  }
+
+  return { messages: [] };
 }
 
 /**
